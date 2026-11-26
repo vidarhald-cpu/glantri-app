@@ -270,7 +270,10 @@ if (!hasTaskApplicationDatabase) {
       const before = await stored(fixture.guardId);
 
       const response = await putState({
-        body: { state: await markedState(fixture.guardId) },
+        body: {
+          expectedParticipantRevision: before.updatedAt,
+          state: await markedState(fixture.guardId),
+        },
         cookie: fixture.gmACookie,
         participantId: fixture.guardId,
         scenarioId: fixture.aLiveId,
@@ -293,13 +296,16 @@ if (!hasTaskApplicationDatabase) {
         url: `/scenarios/${fixture.aLiveId}/my-participant`,
       });
       expect(received.statusCode, received.body).toBe(200);
-      const state = received.json<{
-        participant: { state: { combat: Record<string, unknown> } };
-      }>().participant.state;
+      const { state, updatedAt } = received.json<{
+        participant: { state: { combat: Record<string, unknown> }; updatedAt: string };
+      }>().participant;
       const before = await stored(fixture.ariId);
 
       const response = await putState({
-        body: { state: { ...state, combat: { ...state.combat, lastDeclarationNotes: MARKER } } },
+        body: {
+          expectedParticipantRevision: updatedAt,
+          state: { ...state, combat: { ...state.combat, lastDeclarationNotes: MARKER } },
+        },
         cookie: fixture.playerCookie,
         participantId: fixture.ariId,
         scenarioId: fixture.aLiveId,

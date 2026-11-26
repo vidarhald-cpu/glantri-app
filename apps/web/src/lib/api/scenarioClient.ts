@@ -265,6 +265,8 @@ export async function addScenarioParticipantFromEntityOnServer(
 }
 
 export async function updateScenarioParticipantStateOnServer(input: {
+  /** The participant's `updatedAt` the state was built from; a stale save is refused. */
+  expectedParticipantRevision: string;
   participantId: string;
   scenarioId: string;
   state: ScenarioParticipant["state"];
@@ -273,6 +275,7 @@ export async function updateScenarioParticipantStateOnServer(input: {
     `/scenarios/${input.scenarioId}/participants/${input.participantId}/state`,
     {
       body: JSON.stringify({
+        expectedParticipantRevision: input.expectedParticipantRevision,
         state: input.state,
       }),
       method: "PUT",

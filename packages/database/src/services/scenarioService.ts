@@ -470,6 +470,10 @@ export class ScenarioService {
   }
 
   async addCharacterParticipant(input: {
+    /** The authenticated user who adds the Character, recorded on `participant_added`. */
+    actorUserId?: string | null;
+    /** How the Character was added, recorded as the audit row's provenance. */
+    addPath?: "gm_add" | "player_join";
     characterId: string;
     controlledByUserId?: string | null;
     displayOrder?: number | null;
@@ -554,9 +558,11 @@ export class ScenarioService {
     await this.repository.createScenarioEventLog({
       eventType: "participant_added",
       participantId: participant.id,
+      actorUserId: input.actorUserId ?? null,
       payload: {
         characterId: character.id,
         joinSource: participant.joinSource,
+        provenance: { addPath: input.addPath ?? "gm_add" },
         role: participant.role,
         sourceType: participant.sourceType,
       },
@@ -695,6 +701,8 @@ export class ScenarioService {
   }
 
   async addEntityParticipant(input: {
+    /** The authenticated GM who adds the entity, recorded on `participant_added`. */
+    actorUserId?: string | null;
     entityId?: string;
     expectedGmUserId?: string;
     entityInput?: {
@@ -765,10 +773,12 @@ export class ScenarioService {
     await this.repository.createScenarioEventLog({
       eventType: "participant_added",
       participantId: participant.id,
+      actorUserId: input.actorUserId ?? null,
       payload: {
         entityId: entity.id || null,
         isTemporary: input.isTemporary ?? false,
         joinSource: participant.joinSource,
+        provenance: { addPath: "gm_add" },
         role: participant.role,
         sourceType: participant.sourceType,
       },

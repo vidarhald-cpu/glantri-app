@@ -486,6 +486,7 @@ if (!process.env.DATABASE_URL_TEST) {
           encounterService.updateScenarioParticipantState({
             participantId: participant.id,
             scenarioId: scenario.id,
+            writer: { authority: "gm", userId: gm.id },
             state: {
               ...participant.state,
               health: {
@@ -565,12 +566,14 @@ if (!process.env.DATABASE_URL_TEST) {
       const afterCombat = await service.updateScenarioParticipantState({
         participantId: loaded.id,
         scenarioId: scenario.id,
-        state: addEffect("combat-hit")(loaded),
+        update: addEffect("combat-hit"),
+        writer: { authority: "gm", userId: gm.id },
       });
       const afterGm = await service.updateScenarioParticipantState({
         participantId: loaded.id,
         scenarioId: scenario.id,
         update: addEffect("gm-effect"),
+        writer: { authority: "gm", userId: gm.id },
       });
       expect(afterGm.state.combatEffects?.effects.map((entry) => entry.id)).toEqual([
         "combat-hit",
@@ -587,6 +590,7 @@ if (!process.env.DATABASE_URL_TEST) {
             participantId: loaded.id,
             scenarioId: scenario.id,
             update: addEffect(id),
+            writer: { authority: "gm", userId: gm.id },
           }),
         ),
       );
@@ -603,6 +607,7 @@ if (!process.env.DATABASE_URL_TEST) {
           update: () => {
             throw new Error("refused");
           },
+          writer: { authority: "gm", userId: gm.id },
         }),
       ).rejects.toThrow("refused");
       expect(await scenarioRepository.getScenarioParticipantById(loaded.id, scenario.id)).toEqual(
@@ -681,6 +686,7 @@ if (!process.env.DATABASE_URL_TEST) {
           participantId: target.id,
           scenarioId: otherScenario.id,
           state: misdirected,
+          writer: { authority: "gm", userId: gm.id },
         }),
       ).rejects.toThrow("Scenario participant not found.");
       // And by the repository on its own.
@@ -698,9 +704,11 @@ if (!process.env.DATABASE_URL_TEST) {
 
       // Through its own Scenario the same write is stored and logged, as before.
       const written = await service.updateScenarioParticipantState({
+        expectedParticipantRevision: target.updatedAt,
         participantId: target.id,
         scenarioId: scenario.id,
         state: misdirected,
+        writer: { authority: "gm", userId: gm.id },
       });
       expect(written.state.combat.lastDeclarationNotes).toBe("misdirected");
       expect(await eventCount()).toBe(eventsBefore + 1);

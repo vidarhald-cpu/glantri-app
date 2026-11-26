@@ -9,6 +9,7 @@ import {
   type CombatEffectsState,
 } from "../encounter/combatEffects";
 import { buildPlayerFacing, LEAF, playerFacingObject } from "../encounter/playerFacingSchema";
+import { canonicalJsonKey } from "../content/catalogueSnapshotIntegrity";
 import { revealableEquipmentState } from "../equipment/itemFacts";
 import { armorComponentKey } from "../equipment/itemOverrides";
 import { canonicalizeLegacyEquipmentSnapshotItems } from "../equipment/schemas";
@@ -19,7 +20,6 @@ import {
   scenarioParticipantSchema,
   scenarioParticipantSnapshotSchema,
   scenarioParticipantStateSchema,
-  type ScenarioCombatModifierEntry,
   type ScenarioParticipant,
   type ScenarioParticipantCombatContext,
   type ScenarioParticipantState,
@@ -432,6 +432,43 @@ function withArmorComponentIdentityOnlyWhereRevealed(equipmentState: unknown): u
   return visit(equipmentState);
 }
 
+/** The state a controlling player receives: `buildPlayerFacingScenarioParticipant`'s `state`. */
+function buildPlayerFacingScenarioParticipantState(
+  state: ScenarioParticipantState,
+): PlayerFacingScenarioParticipantState {
+  const { combat } = state;
+
+  return {
+    combat: {
+      combatContext: buildPlayerFacingCombatContext(
+        scenarioParticipantCombatContextSchema.parse(combat.combatContext ?? {}),
+      ),
+      currentDistanceBand: combat.currentDistanceBand,
+      declarationSubmittedAt: combat.declarationSubmittedAt,
+      engaged: combat.engaged,
+      initiativeRoll: combat.initiativeRoll,
+      lastDeclaredActionId: combat.lastDeclaredActionId,
+      lastDeclaredEncounterId: combat.lastDeclaredEncounterId,
+      lastDeclaredMovementId: combat.lastDeclaredMovementId,
+      lastDeclaredRoundNumber: combat.lastDeclaredRoundNumber,
+      lastDeclaredSecondaryActionId: combat.lastDeclaredSecondaryActionId,
+      lastDeclarationNotes: combat.lastDeclarationNotes,
+      lastDeclarationIntent: combat.lastDeclarationIntent,
+      lastMovementIntent: combat.lastMovementIntent,
+      stance: combat.stance,
+    },
+    combatEffects: state.combatEffects
+      ? buildPlayerFacingCombatEffectsState(state.combatEffects)
+      : undefined,
+    conditions: state.conditions,
+    equipment: state.equipment,
+    health: state.health,
+    modifiers: state.modifiers,
+    resources: state.resources,
+    snapshotVersion: state.snapshotVersion,
+  };
+}
+
 /**
  * The additive projection of a participant for the player who controls it. Callers decide that
  * the viewer controls the participant; this function decides what such a viewer sees.
@@ -439,8 +476,6 @@ function withArmorComponentIdentityOnlyWhereRevealed(equipmentState: unknown): u
 export function buildPlayerFacingScenarioParticipant(
   participant: ScenarioParticipant,
 ): PlayerFacingScenarioParticipant {
-  const { combat } = participant.state;
-
   return playerFacingScenarioParticipantSchema.parse({
     characterId: participant.characterId,
     controlledByUserId: participant.controlledByUserId,
@@ -473,126 +508,326 @@ export function buildPlayerFacingScenarioParticipant(
       sourceUpdatedAt: participant.snapshot.sourceUpdatedAt,
     },
     sourceType: participant.sourceType,
-    state: {
-      combat: {
-        combatContext: buildPlayerFacingCombatContext(
-          scenarioParticipantCombatContextSchema.parse(combat.combatContext ?? {}),
-        ),
-        currentDistanceBand: combat.currentDistanceBand,
-        declarationSubmittedAt: combat.declarationSubmittedAt,
-        engaged: combat.engaged,
-        initiativeRoll: combat.initiativeRoll,
-        lastDeclaredActionId: combat.lastDeclaredActionId,
-        lastDeclaredEncounterId: combat.lastDeclaredEncounterId,
-        lastDeclaredMovementId: combat.lastDeclaredMovementId,
-        lastDeclaredRoundNumber: combat.lastDeclaredRoundNumber,
-        lastDeclaredSecondaryActionId: combat.lastDeclaredSecondaryActionId,
-        lastDeclarationNotes: combat.lastDeclarationNotes,
-        lastDeclarationIntent: combat.lastDeclarationIntent,
-        lastMovementIntent: combat.lastMovementIntent,
-        stance: combat.stance,
-      },
-      combatEffects: participant.state.combatEffects
-        ? buildPlayerFacingCombatEffectsState(participant.state.combatEffects)
-        : undefined,
-      conditions: participant.state.conditions,
-      equipment: participant.state.equipment,
-      health: participant.state.health,
-      modifiers: participant.state.modifiers,
-      resources: participant.state.resources,
-      snapshotVersion: participant.state.snapshotVersion,
-    },
+    state: buildPlayerFacingScenarioParticipantState(participant.state),
     tacticalGroupId: participant.tacticalGroupId,
     updatedAt: participant.updatedAt,
     visibilityOverrides: participant.visibilityOverrides,
   });
 }
 
-const NO_COMBAT_EFFECTS = { effects: [], events: [] };
+/**
+ * The write authority over a Scenario participant's state, for every
+ * whole-state replacement (`PUT /scenarios/:scenarioId/participants/:participantId/state` and the
+ * system writers). `EncounterService.updateScenarioParticipantState` calls
+ * `resolveScenarioParticipantStateReplacement` inside the participant's row lock, with the
+ * participant as stored under that lock, so what it compares with and keeps is never an earlier
+ * read. A refusal aborts the write: nothing is stored and nothing is logged.
+ *
+ * - **Player**: only player-owned fields are taken from the submission — the declaration and intent
+ *   fields and the combat-context selections. Every other field must equal the stored value or the
+ *   value the player received (`buildPlayerFacingScenarioParticipant`); it is then kept as stored.
+ *   A changed value is refused, never stored. Equipment and ammunition are protected the same way
+ *   (this version has no separate equipment write rule). Attribution is set by the server.
+ * - **GM**: the submitted combat effects (bleed accumulators included) must equal the stored ones.
+ *   They change only through the explicit effects operation (`combatEffectsChange`), never through a
+ *   whole-state save, so an omitted, emptied or stale copy is refused rather than dropped.
+ * - **System**: never changes combat effects; the stored effects are kept.
+ *
+ * The GM and the player name the revision (`updatedAt`) the state was built from; a missing or
+ * stale revision is refused, so a save never overwrites a later write.
+ */
 
-type ModifierBucketKey = keyof ScenarioParticipantCombatContext["modifierBuckets"];
+export type ScenarioParticipantStateWriteRefusalCode =
+  | "participant_combat_effects_gm_only"
+  | "participant_combat_effects_protected"
+  | "participant_state_changed"
+  | "participant_state_gm_only"
+  | "participant_state_revision_required";
+
+const REFUSAL_STATUS: Record<ScenarioParticipantStateWriteRefusalCode, 400 | 403 | 409> = {
+  participant_combat_effects_gm_only: 403,
+  participant_combat_effects_protected: 409,
+  participant_state_changed: 409,
+  participant_state_gm_only: 403,
+  participant_state_revision_required: 400,
+};
 
 /**
- * The state to store when the player who controls a participant saves its state back through
- * `PUT /scenarios/:scenarioId/participants/:participantId/state` (#502 Tier 1 repair).
- *
- * Players used to receive the stored state, so saving back what they received changed nothing. They
- * now receive the state `buildPlayerFacingScenarioParticipant` builds, which omits what only the GM
- * sees. Saving that back must stay valid and must not erase what it omits:
- *
- * - combat effects stay the GM's to edit. Effects equal to the stored ones (the state players used to
- *   receive) or to their player-facing projection (the state players receive now) keep the stored
- *   effects; any other effects are an edit, and the result is `undefined`, which the route refuses as
- *   it always has;
- * - a submitted modifier entry without `canonicalLifecycle` or `canonicalTransitions` keeps the stored
- *   entry's (same bucket, same id) — the GM correction record the entry a player used to save back
- *   still carried;
- * - `declarationSubmittedByUserId` keeps its stored value when the submission omits it.
- *
- * Everything the player can see is taken from the submission, exactly as before.
+ * A refused participant-state write. Its body carries the code, the message and, for a protected
+ * field refusal, the field names only: never a stored value.
  */
-export function mergePlayerSubmittedScenarioParticipantState(input: {
+export class ScenarioParticipantStateWriteRefusal extends Error {
+  readonly code: ScenarioParticipantStateWriteRefusalCode;
+  readonly fields: readonly string[] | undefined;
+  readonly status: 400 | 403 | 409;
+
+  constructor(
+    code: ScenarioParticipantStateWriteRefusalCode,
+    message: string,
+    fields?: readonly string[],
+  ) {
+    super(message);
+    this.name = "ScenarioParticipantStateWriteRefusal";
+    this.code = code;
+    this.fields = fields;
+    this.status = REFUSAL_STATUS[code];
+  }
+}
+
+/** The writer of a participant-state replacement, as `ParticipantStateWriter` in the database. */
+export type ScenarioParticipantStateWriterAuthority =
+  | { authority: "gm"; userId: string }
+  | { authority: "player"; userId: string }
+  | { authority: "system" };
+
+/** The player-owned combat-context selections. */
+const PLAYER_COMBAT_CONTEXT_SELECTION_KEYS = [
+  "attackModeId",
+  "incomingAttackSide",
+  "mainHandParryDirection",
+  "offHandParryDirection",
+  "parrySource",
+  "selectedOpponentId",
+  "targetLocation",
+  "targetParticipantId",
+] as const satisfies readonly (keyof ScenarioParticipantCombatContext)[];
+
+/** The player-owned declaration and intent fields: those the combat declaration writes. */
+const PLAYER_DECLARATION_KEYS = [
+  "declarationSubmittedAt",
+  "lastDeclaredActionId",
+  "lastDeclaredEncounterId",
+  "lastDeclaredMovementId",
+  "lastDeclaredRoundNumber",
+  "lastDeclaredSecondaryActionId",
+  "lastDeclarationIntent",
+  "lastDeclarationNotes",
+  "lastMovementIntent",
+] as const satisfies readonly (keyof ScenarioParticipantState["combat"])[];
+
+/** Field path -> how a refusal names it. Everything here is the GM's (or the rules'). */
+const PLAYER_PROTECTED_FIELDS: ReadonlyArray<{
+  label: string;
+  path: string;
+  read: (state: ScenarioParticipantState) => unknown;
+}> = [
+  { label: "health", path: "health", read: (state) => state.health },
+  { label: "conditions", path: "conditions", read: (state) => state.conditions },
+  { label: "modifiers", path: "modifiers", read: (state) => state.modifiers },
+  // Ammunition included; this version has no separate equipment write rule.
+  { label: "resources", path: "resources", read: (state) => state.resources },
+  { label: "equipment", path: "equipment", read: (state) => state.equipment },
+  { label: "snapshot version", path: "snapshotVersion", read: (state) => state.snapshotVersion },
+  { label: "engagement", path: "combat.engaged", read: (state) => state.combat.engaged },
+  {
+    label: "initiative roll",
+    path: "combat.initiativeRoll",
+    read: (state) => state.combat.initiativeRoll,
+  },
+  { label: "stance", path: "combat.stance", read: (state) => state.combat.stance },
+  {
+    label: "distance band",
+    path: "combat.currentDistanceBand",
+    read: (state) => state.combat.currentDistanceBand,
+  },
+  {
+    label: "situational modifiers",
+    path: "combat.combatContext.modifierBuckets",
+    read: (state) => state.combat.combatContext.modifierBuckets,
+  },
+];
+
+const NO_COMBAT_EFFECTS = { effects: [], events: [] };
+
+/** Key-order-independent identity; an absent key and an `undefined` one are the same. */
+function sameValue(left: unknown, right: unknown): boolean {
+  return canonicalJsonKey(left) === canonicalJsonKey(right);
+}
+
+function combatEffectsKey(combatEffects: CombatEffectsState | undefined): string {
+  return canonicalJsonKey(combatEffectsStateSchema.parse(combatEffects ?? NO_COMBAT_EFFECTS));
+}
+
+/** The state the controlling player receives, in the stored shape (defaults applied). */
+function receivedScenarioParticipantState(
+  state: ScenarioParticipantState,
+): ScenarioParticipantState {
+  return scenarioParticipantStateSchema.parse(
+    playerFacingScenarioParticipantStateSchema.parse(
+      buildPlayerFacingScenarioParticipantState(state),
+    ),
+  );
+}
+
+/** `stored` with each of `keys` taken from `submitted`; a key absent from `submitted` is cleared. */
+function withSubmittedKeys<T extends object, K extends keyof T>(
+  stored: T,
+  submitted: T,
+  keys: readonly K[],
+): T {
+  const next = { ...stored };
+  for (const key of keys) {
+    if (submitted[key] === undefined) delete next[key];
+    else next[key] = submitted[key];
+  }
+  return next;
+}
+
+function pickKeys<T extends object, K extends keyof T>(record: T, keys: readonly K[]) {
+  return Object.fromEntries(keys.map((key) => [key, record[key]]));
+}
+
+/**
+ * The declaration's attribution, set by the server and never taken from a submission: the
+ * authenticated writer when anything the player owns changed, otherwise the stored attribution.
+ */
+function serverSetDeclarationAttribution(input: {
+  actorUserId: string;
+  combat: ScenarioParticipantState["combat"];
   currentState: ScenarioParticipantState;
   submittedState: ScenarioParticipantState;
-}): ScenarioParticipantState | undefined {
+}): ScenarioParticipantState["combat"] {
+  const owned = (state: ScenarioParticipantState) => ({
+    declaration: pickKeys(state.combat, PLAYER_DECLARATION_KEYS),
+    selections: pickKeys(state.combat.combatContext, PLAYER_COMBAT_CONTEXT_SELECTION_KEYS),
+  });
+  const attribution = sameValue(owned(input.submittedState), owned(input.currentState))
+    ? input.currentState.combat.declarationSubmittedByUserId
+    : input.actorUserId;
+  const { declarationSubmittedByUserId: _submitted, ...combat } = input.combat;
+
+  return attribution === undefined
+    ? combat
+    : { ...combat, declarationSubmittedByUserId: attribution };
+}
+
+/**
+ * The state to store when the player who controls a participant saves its whole state, decided
+ * against the participant as stored under the write's row lock.
+ *
+ * @throws ScenarioParticipantStateWriteRefusal when a field the player does not own changed.
+ */
+export function mergePlayerSubmittedScenarioParticipantState(input: {
+  /** The authenticated player; the declaration's attribution is set from it, never submitted. */
+  actorUserId: string;
+  currentState: ScenarioParticipantState;
+  submittedState: ScenarioParticipantState;
+}): ScenarioParticipantState {
   const { currentState, submittedState } = input;
-  const submittedEffects = JSON.stringify(submittedState.combatEffects ?? NO_COMBAT_EFFECTS);
-  const storedEffects = JSON.stringify(currentState.combatEffects ?? NO_COMBAT_EFFECTS);
-  const receivedEffects = JSON.stringify(
-    currentState.combatEffects
-      ? combatEffectsStateSchema.parse(
-          buildPlayerFacingCombatEffectsState(currentState.combatEffects),
-        )
-      : NO_COMBAT_EFFECTS,
+  const receivedState = receivedScenarioParticipantState(currentState);
+
+  const changed = PLAYER_PROTECTED_FIELDS.filter(
+    ({ read }) =>
+      !sameValue(read(submittedState), read(currentState)) &&
+      !sameValue(read(submittedState), read(receivedState)),
   );
 
-  if (submittedEffects !== storedEffects && submittedEffects !== receivedEffects) {
-    return undefined;
+  if (changed.length > 0) {
+    throw new ScenarioParticipantStateWriteRefusal(
+      "participant_state_gm_only",
+      `Only the GM can change ${changed.map(({ label }) => label).join(", ")}. Nothing was changed.`,
+      changed.map(({ path }) => path),
+    );
   }
 
-  const storedBuckets = currentState.combat.combatContext.modifierBuckets;
-  const submittedContext = submittedState.combat.combatContext;
-  const keepStoredCorrectionRecord =
-    (bucket: ModifierBucketKey) =>
-    (entry: ScenarioCombatModifierEntry): ScenarioCombatModifierEntry => {
-      const stored = storedBuckets[bucket].find((candidate) => candidate.id === entry.id);
-      return {
-        ...entry,
-        ...(entry.canonicalLifecycle === undefined && stored?.canonicalLifecycle !== undefined
-          ? { canonicalLifecycle: stored.canonicalLifecycle }
-          : {}),
-        ...(entry.canonicalTransitions === undefined && stored?.canonicalTransitions !== undefined
-          ? { canonicalTransitions: stored.canonicalTransitions }
-          : {}),
-      };
+  const submittedEffects = combatEffectsKey(submittedState.combatEffects);
+
+  if (
+    submittedEffects !== combatEffectsKey(currentState.combatEffects) &&
+    submittedEffects !== combatEffectsKey(receivedState.combatEffects)
+  ) {
+    throw new ScenarioParticipantStateWriteRefusal(
+      "participant_combat_effects_gm_only",
+      "Only GM users can edit combat effects.",
+      ["combatEffects"],
+    );
+  }
+
+  return {
+    ...currentState,
+    combat: serverSetDeclarationAttribution({
+      actorUserId: input.actorUserId,
+      combat: {
+        ...withSubmittedKeys(currentState.combat, submittedState.combat, PLAYER_DECLARATION_KEYS),
+        combatContext: withSubmittedKeys(
+          currentState.combat.combatContext,
+          submittedState.combat.combatContext,
+          PLAYER_COMBAT_CONTEXT_SELECTION_KEYS,
+        ),
+      },
+      currentState,
+      submittedState,
+    }),
+  };
+}
+
+/**
+ * Decides one whole-state replacement of a participant against the participant as stored under
+ * the write's row lock (`current`). Returns the state to store; the stored combat effects are
+ * always kept.
+ *
+ * @throws ScenarioParticipantStateWriteRefusal and nothing may be written.
+ */
+export function resolveScenarioParticipantStateReplacement(input: {
+  current: Pick<ScenarioParticipant, "state" | "updatedAt">;
+  /** The participant `updatedAt` the GM's or player's state was built from. */
+  expectedParticipantRevision?: string;
+  submittedState: ScenarioParticipantState;
+  writer: ScenarioParticipantStateWriterAuthority;
+}): ScenarioParticipantState {
+  const { current, writer } = input;
+  const currentState = current.state;
+  const submittedState = scenarioParticipantStateSchema.parse(input.submittedState);
+
+  if (writer.authority === "system") {
+    return { ...submittedState, combatEffects: currentState.combatEffects };
+  }
+
+  const expected = Date.parse(input.expectedParticipantRevision ?? "");
+
+  if (!Number.isFinite(expected)) {
+    throw new ScenarioParticipantStateWriteRefusal(
+      "participant_state_revision_required",
+      "This save does not name the version of the combatant it was made from. Reload it and save again; nothing was changed.",
+    );
+  }
+
+  if (expected !== Date.parse(current.updatedAt)) {
+    throw new ScenarioParticipantStateWriteRefusal(
+      "participant_state_changed",
+      "This combatant changed after it was loaded. Reload it and save again; nothing was changed.",
+    );
+  }
+
+  if (writer.authority === "player") {
+    return {
+      ...mergePlayerSubmittedScenarioParticipantState({
+        actorUserId: writer.userId,
+        currentState,
+        submittedState,
+      }),
+      combatEffects: currentState.combatEffects,
     };
-  const declarationSubmittedByUserId =
-    submittedState.combat.declarationSubmittedByUserId ??
-    currentState.combat.declarationSubmittedByUserId;
+  }
+
+  if (
+    combatEffectsKey(submittedState.combatEffects) !== combatEffectsKey(currentState.combatEffects)
+  ) {
+    throw new ScenarioParticipantStateWriteRefusal(
+      "participant_combat_effects_protected",
+      "This save would change the combat effects. Edit effects in the effect editor; nothing was changed.",
+      ["combatEffects"],
+    );
+  }
 
   return {
     ...submittedState,
-    combat: {
-      ...submittedState.combat,
-      combatContext: {
-        ...submittedContext,
-        modifierBuckets: {
-          general: submittedContext.modifierBuckets.general.map(
-            keepStoredCorrectionRecord("general"),
-          ),
-          situationDb: submittedContext.modifierBuckets.situationDb.map(
-            keepStoredCorrectionRecord("situationDb"),
-          ),
-          situationInitiative: submittedContext.modifierBuckets.situationInitiative.map(
-            keepStoredCorrectionRecord("situationInitiative"),
-          ),
-          situationObSkill: submittedContext.modifierBuckets.situationObSkill.map(
-            keepStoredCorrectionRecord("situationObSkill"),
-          ),
-        },
-      },
-      ...(declarationSubmittedByUserId === undefined ? {} : { declarationSubmittedByUserId }),
-    },
+    combat: serverSetDeclarationAttribution({
+      actorUserId: writer.userId,
+      combat: submittedState.combat,
+      currentState,
+      submittedState,
+    }),
     combatEffects: currentState.combatEffects,
   };
 }

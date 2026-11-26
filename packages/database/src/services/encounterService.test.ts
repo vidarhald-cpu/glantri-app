@@ -78,10 +78,13 @@ describe("EncounterService participant effect modifier refresh", () => {
       },
     });
 
+    // Effects change only through a derived update (the effects operation's path), never through
+    // a whole-state replacement.
     const updated = await service.updateScenarioParticipantState({
       participantId: participant.id,
       scenarioId: "scenario-1",
-      state: nextState,
+      update: () => nextState,
+      writer: { authority: "gm", userId: "test-gm" },
     });
 
     expect(updated.state.combat.combatContext.modifierBuckets.general).toEqual([
@@ -93,7 +96,11 @@ describe("EncounterService participant effect modifier refresh", () => {
         value: -2,
       }),
     ]);
-    expect(eventLogs.at(-1)?.payload).toEqual(updated.state);
+    expect(eventLogs.at(-1)?.payload).toEqual({
+      ...updated.state,
+      provenance: { authority: "gm", operation: "derived_update" },
+    });
+    expect(eventLogs.at(-1)?.actorUserId).toBe("test-gm");
   });
 
   it("passes participant and encounter SU state through one combat transaction", async () => {

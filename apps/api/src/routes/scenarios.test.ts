@@ -103,6 +103,7 @@ import {
   activeCombatMutationResponseSchema,
   armorComponentKey,
   resolveEffectiveItemTemplate,
+  resolveScenarioParticipantStateReplacement,
   type ArmorTemplate,
 } from "@glantri/domain";
 import {
@@ -33690,21 +33691,33 @@ describe("#502 privacy hardening Tier 1 — converted player boundaries", () => 
       mocks.requireAuthenticatedUser.mockResolvedValue(user);
       mocks.scenarioService.getScenarioParticipantById.mockResolvedValue(stored);
       mocks.encounterService.updateScenarioParticipantState.mockReset();
+      // The service decides the replacement against the stored participant.
+      let written: Record<string, unknown> | undefined;
       mocks.encounterService.updateScenarioParticipantState.mockImplementation(
-        async (input: { state: unknown }) => ({ ...stored, state: input.state }),
+        async (
+          input: Parameters<typeof resolveScenarioParticipantStateReplacement>[0] & {
+            state: ScenarioParticipant["state"];
+          },
+        ) => {
+          const next = resolveScenarioParticipantStateReplacement({
+            // As the repository maps the locked row: through the state schema.
+            current: { ...stored, state: scenarioParticipantStateSchema.parse(stored.state) },
+            expectedParticipantRevision: input.expectedParticipantRevision,
+            submittedState: input.state,
+            writer: input.writer,
+          });
+          written = next as unknown as Record<string, unknown>;
+          return { ...stored, state: next };
+        },
       );
       const app = await buildScenarioTestApp();
       const response = await app.inject({
         method: "PUT",
-        payload: { state: state ?? stored.state },
+        payload: { expectedParticipantRevision: stored.updatedAt, state: state ?? stored.state },
         url: "/scenarios/scenario-1/participants/participant-1/state",
       });
       await app.close();
-      const writes = mocks.encounterService.updateScenarioParticipantState.mock.calls;
-      return {
-        response,
-        written: writes.at(-1)?.[0]?.state as Record<string, unknown> | undefined,
-      };
+      return { response, written };
     }
 
     describe("GET /scenarios/:scenarioId/my-participant", () => {
@@ -33850,20 +33863,18 @@ describe("#502 privacy hardening Tier 1 — converted player boundaries", () => 
         expect(JSON.stringify(fromReceived.written)).toContain("SECRET_DECLARING_USER");
       });
 
-      it("takes the player's change to a modifier entry and keeps its correction record", async () => {
-        type WrittenCombat = {
-          combatContext: { modifierBuckets: { general: Array<Record<string, unknown>> } };
-        };
-        const generalEntry = (state: Record<string, unknown> | undefined) =>
-          (state?.combat as WrittenCombat).combatContext.modifierBuckets.general[0];
-        const fromStored = await updateState(mocks.playerUser);
+      it("refuses the player's change to a modifier entry (the GM's numerical modifiers)", async () => {
         const received = (await loadMyParticipant(mocks.playerUser)).json().participant.state;
         received.combat.combatContext.modifierBuckets.general[0].value = -5;
         const { response, written } = await updateState(mocks.playerUser, received);
 
-        expect(response.statusCode, response.body).toBe(200);
-        expect(generalEntry(written)).toEqual({ ...generalEntry(fromStored.written), value: -5 });
-        expect(generalEntry(written)).toHaveProperty("canonicalTransitions");
+        expect(response.statusCode, response.body).toBe(403);
+        expect(response.json()).toEqual({
+          code: "participant_state_gm_only",
+          error: "Only the GM can change situational modifiers. Nothing was changed.",
+          fields: ["combat.combatContext.modifierBuckets"],
+        });
+        expect(written).toBeUndefined();
       });
 
       it("still refuses a player's change to combat effects", async () => {
@@ -33872,7 +33883,11 @@ describe("#502 privacy hardening Tier 1 — converted player boundaries", () => 
         const { response, written } = await updateState(mocks.playerUser, received);
 
         expect(response.statusCode, response.body).toBe(403);
-        expect(response.json()).toEqual({ error: "Only GM users can edit combat effects." });
+        expect(response.json()).toEqual({
+          code: "participant_combat_effects_gm_only",
+          error: "Only GM users can edit combat effects.",
+          fields: ["combatEffects"],
+        });
         expect(written).toBeUndefined();
       });
 

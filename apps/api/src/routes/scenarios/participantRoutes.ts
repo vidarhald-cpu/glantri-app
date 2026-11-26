@@ -13,11 +13,11 @@ import {
   buildPlayerFacingScenarioParticipant,
   isScenarioLiveInteractive,
   buildScenarioPlayerVisibleParticipants,
-  mergePlayerSubmittedScenarioParticipantState,
   reusableEntityKindSchema,
   scenarioParticipantJoinSourceSchema,
   scenarioParticipantRoleSchema,
   scenarioParticipantStateSchema,
+  ScenarioParticipantStateWriteRefusal,
   type PlayerFacingScenarioParticipant,
 } from "@glantri/domain";
 
@@ -233,6 +233,8 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const participant = await scenarioService.addCharacterParticipant({
+        actorUserId: user.id,
+        addPath: isGameMaster ? "gm_add" : "player_join",
         characterId,
         controlledByUserId: isGameMaster
           ? (parseOptionalNullableString(body, "controlledByUserId") ?? user.id)
@@ -344,6 +346,7 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const participant = await scenarioService.addEntityParticipant({
+        actorUserId: user.id,
         controlledByUserId: parseOptionalNullableString(body, "controlledByUserId") ?? user.id,
         displayOrder: parseOptionalInteger(body, "displayOrder"),
         entityId,
@@ -389,7 +392,11 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
       // still replaces the whole state.
       const submitted =
         body.combatEffectsChange === undefined
-          ? { kind: "state" as const, state: scenarioParticipantStateSchema.parse(body.state) }
+          ? {
+              expectedParticipantRevision: parseOptionalString(body, "expectedParticipantRevision"),
+              kind: "state" as const,
+              state: scenarioParticipantStateSchema.parse(body.state),
+            }
           : {
               change: parseParticipantCombatEffectsChange(body.combatEffectsChange),
               kind: "combat_effects_change" as const,
@@ -438,6 +445,7 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
                   }),
                 }),
               }),
+            writer: { authority: "gm", userId: user.id },
           });
 
           return { participant };
@@ -458,9 +466,6 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
         }
       }
 
-      const submittedState = submitted.state;
-      let acceptedState = submittedState;
-
       if (access.mode === "player") {
         const participant = await scenarioService.getScenarioParticipantById(
           participantId,
@@ -470,18 +475,6 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
         if (!participant || participant.controlledByUserId !== user.id) {
           return reply.code(403).send({ error: "Access denied." });
         }
-
-        // The player receives the player-facing state (#502); what it omits is kept from storage.
-        const mergedState = mergePlayerSubmittedScenarioParticipantState({
-          currentState: scenarioParticipantStateSchema.parse(participant.state),
-          submittedState,
-        });
-
-        if (!mergedState) {
-          return reply.code(403).send({ error: "Only GM users can edit combat effects." });
-        }
-
-        acceptedState = mergedState;
       } else if (!(await scenarioService.getScenarioParticipantById(participantId, scenarioId))) {
         // #1140: the GM is authorized for the Scenario in the URL, and only for its participants.
         // A participant of any other Scenario — in another GM's Campaign, or in another Scenario of
@@ -489,26 +482,46 @@ export const participantRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(404).send({ error: "Scenario participant not found." });
       }
 
-      const nextState = scenarioParticipantStateSchema.parse({
-        ...acceptedState,
-        combatEffects: attachCanonicalPersistentEffectLifecycles({
-          combatEffects: acceptedState.combatEffects,
-        }),
-      });
+      try {
+        // The service decides the replacement under the participant's row lock: the revision it
+        // was built from, the fields a player owns, and the stored combat effects. A refusal
+        // writes nothing.
+        const participant = await encounterService.updateScenarioParticipantState({
+          expectedParticipantRevision: submitted.expectedParticipantRevision,
+          participantId,
+          scenarioId,
+          state: submitted.state,
+          writer: { authority: access.mode === "gm" ? "gm" : "player", userId: user.id },
+        });
 
-      const participant = await encounterService.updateScenarioParticipantState({
-        participantId,
-        scenarioId,
-        state: nextState,
-      });
+        if (access.mode === "player") {
+          return playerParticipantResponse({
+            participant: buildPlayerFacingScenarioParticipant(participant),
+          });
+        }
 
-      if (access.mode === "player") {
-        return playerParticipantResponse({
-          participant: buildPlayerFacingScenarioParticipant(participant),
+        return { participant };
+      } catch (error) {
+        if (!(error instanceof ScenarioParticipantStateWriteRefusal)) {
+          throw error;
+        }
+
+        // Code, message and field names only: never a stored value. The GM may refresh from the
+        // current participant after a stale save, as after a stale effect edit.
+        return reply.code(error.status).send({
+          code: error.code,
+          error: error.message,
+          ...(error.fields ? { fields: error.fields } : {}),
+          ...(error.code === "participant_state_changed" && access.mode === "gm"
+            ? {
+                participant: await scenarioService.getScenarioParticipantById(
+                  participantId,
+                  scenarioId,
+                ),
+              }
+            : {}),
         });
       }
-
-      return { participant };
     } catch (error) {
       return reply.code(400).send({
         error: error instanceof Error ? error.message : "Unable to update participant state.",

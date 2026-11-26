@@ -5,6 +5,7 @@ import {
   buildPlayerFacingCombatContext,
   buildPlayerFacingScenarioParticipant,
   mergePlayerSubmittedScenarioParticipantState,
+  ScenarioParticipantStateWriteRefusal,
   withoutWorkbookImportProvenance,
   type PlayerFacingScenarioParticipant,
 } from "../campaign/playerFacingScenarioParticipant";
@@ -730,59 +731,130 @@ describe("#502 repair: a player saving back the player-facing state", () => {
     };
   }
 
+  const merge = (
+    currentState: ScenarioParticipant["state"],
+    submittedState: ScenarioParticipant["state"],
+  ) =>
+    mergePlayerSubmittedScenarioParticipantState({
+      actorUserId: "player-1",
+      currentState,
+      submittedState,
+    });
+  const refusal = (run: () => unknown) => {
+    try {
+      run();
+    } catch (error) {
+      return error as ScenarioParticipantStateWriteRefusal;
+    }
+    throw new Error("expected a refusal");
+  };
+
   it("stores exactly the stored state when the received state is saved back unchanged", () => {
     const stored = storedParticipantWithPrivateMaterial();
     const submittedState = receivedState(stored);
 
     expect(keysAnywhere(submittedState).has("canonicalTransitions")).toBe(false);
-    expect(
-      mergePlayerSubmittedScenarioParticipantState({ currentState: stored.state, submittedState }),
-    ).toEqual(stored.state);
+    expect(merge(stored.state, submittedState)).toEqual(stored.state);
   });
 
   it("stores exactly the stored state when the stored state is saved back, as before #502", () => {
     const stored = storedParticipantWithPrivateMaterial();
 
-    expect(
-      mergePlayerSubmittedScenarioParticipantState({
-        currentState: stored.state,
-        submittedState: stored.state,
-      }),
-    ).toEqual(stored.state);
+    expect(merge(stored.state, stored.state)).toEqual(stored.state);
   });
 
   it("refuses any change to combat effects, visible or not", () => {
     const stored = storedParticipantWithPrivateMaterial();
     const refused = (submittedState: ScenarioParticipant["state"]) =>
-      mergePlayerSubmittedScenarioParticipantState({ currentState: stored.state, submittedState });
+      refusal(() => merge(stored.state, submittedState));
 
-    expect(refused(withEffectChange(receivedState(stored), { modifierValue: 5 }))).toBeUndefined();
-    expect(refused(withEffectChange(stored.state, { modifierValue: 5 }))).toBeUndefined();
-    expect(refused(withEffectChange(stored.state, { canonicalTransitions: [] }))).toBeUndefined();
+    for (const submitted of [
+      withEffectChange(receivedState(stored), { modifierValue: 5 }),
+      withEffectChange(stored.state, { modifierValue: 5 }),
+      withEffectChange(stored.state, { canonicalTransitions: [] }),
+    ]) {
+      const error = refused(submitted);
+      expect(error).toBeInstanceOf(ScenarioParticipantStateWriteRefusal);
+      expect(error.code).toBe("participant_combat_effects_gm_only");
+      expect(error.status).toBe(403);
+    }
   });
 
-  it("takes the player's visible changes and keeps the correction record of a changed entry", () => {
+  // The player owns the declaration and intent fields and the combat-context selections only.
+  it("refuses a change to every field the player does not own, naming the fields and no value", () => {
+    const stored = storedParticipantWithPrivateMaterial();
+    const base = receivedState(stored);
+    const cases: Array<[string, ScenarioParticipant["state"]]> = [
+      ["health", { ...base, health: { ...base.health, maxHp: 99 } }],
+      ["conditions", { ...base, conditions: [{ id: "c", label: "Fine" }] }],
+      ["modifiers", { ...base, modifiers: [{ id: "m", label: "Bonus", value: 50 }] }],
+      ["resources", { ...base, resources: { ...base.resources, actionPoints: 9 } }],
+      ["snapshotVersion", { ...base, snapshotVersion: 7 }],
+      ["combat.engaged", { ...base, combat: { ...base.combat, engaged: true } }],
+      ["combat.initiativeRoll", { ...base, combat: { ...base.combat, initiativeRoll: 20 } }],
+      ["combat.stance", { ...base, combat: { ...base.combat, stance: "defensive" } }],
+      [
+        "combat.currentDistanceBand",
+        { ...base, combat: { ...base.combat, currentDistanceBand: "close" } },
+      ],
+      [
+        "combat.combatContext.modifierBuckets",
+        {
+          ...base,
+          combat: {
+            ...base.combat,
+            combatContext: {
+              ...base.combat.combatContext,
+              modifierBuckets: {
+                ...base.combat.combatContext.modifierBuckets,
+                general: [{ ...base.combat.combatContext.modifierBuckets.general[0]!, value: -5 }],
+              },
+            },
+          },
+        },
+      ],
+    ];
+
+    for (const [path, submitted] of cases) {
+      const error = refusal(() => merge(stored.state, submitted));
+      expect(error.code, path).toBe("participant_state_gm_only");
+      expect(error.status).toBe(403);
+      expect(error.fields).toEqual([path]);
+      expect(error.message).not.toMatch(/99|SECRET|-5|50/);
+    }
+  });
+
+  it("takes the player's declaration and selections, keeps the rest, and attributes the declaration to the player", () => {
     const stored = storedParticipantWithPrivateMaterial();
     const submittedState = receivedState(stored);
-    submittedState.combat.stance = "defensive";
-    submittedState.combat.combatContext.modifierBuckets.general[0]!.value = -5;
+    submittedState.combat.lastDeclarationNotes = "I hold the door.";
+    submittedState.combat.combatContext.parrySource = "shield";
+    submittedState.combat.declarationSubmittedByUserId = "SUBMITTED_USER";
 
-    const merged = mergePlayerSubmittedScenarioParticipantState({
-      currentState: stored.state,
-      submittedState,
-    });
+    const merged = merge(stored.state, submittedState);
 
-    expect(merged?.combat.stance).toBe("defensive");
-    expect(merged?.combat.combatContext.modifierBuckets.general).toEqual([
-      { ...stored.state.combat.combatContext.modifierBuckets.general[0], value: -5 },
-    ]);
-    expect(merged?.combat.declarationSubmittedByUserId).toBe("SECRET_DECLARING_USER");
-    expect(merged?.combatEffects).toEqual(stored.state.combatEffects);
+    expect(merged.combat.lastDeclarationNotes).toBe("I hold the door.");
+    expect(merged.combat.combatContext.parrySource).toBe("shield");
+    expect(merged.combat.combatContext.modifierBuckets).toEqual(
+      stored.state.combat.combatContext.modifierBuckets,
+    );
+    expect(merged.combat.declarationSubmittedByUserId).toBe("player-1");
+    expect(merged.combatEffects).toEqual(stored.state.combatEffects);
+  });
+
+  it("ignores a submitted attribution when nothing the player owns changed", () => {
+    const stored = storedParticipantWithPrivateMaterial();
+    const submittedState = receivedState(stored);
+    submittedState.combat.declarationSubmittedByUserId = "SUBMITTED_USER";
+
+    expect(merge(stored.state, submittedState).combat.declarationSubmittedByUserId).toBe(
+      "SECRET_DECLARING_USER",
+    );
   });
 
   // #517 (Tier 3) closes Tier 1 finding F2: matching a stored entry by id across buckets, rather
   // than within the entry's own bucket, failed no test.
-  it("keeps each entry's own bucket's correction record when an id occurs in two buckets", () => {
+  it("keeps each bucket's stored entries, correction records included, when an id occurs in two buckets", () => {
     const stored = storedParticipantWithPrivateMaterial();
     const general = stored.state.combat.combatContext.modifierBuckets.general[0]!;
     const transition = general.canonicalTransitions![0] as {
@@ -809,12 +881,9 @@ describe("#502 repair: a player saving back the player-facing state", () => {
     } as ScenarioParticipant["state"];
     const submittedState = receivedState({ ...stored, state: current });
 
-    const merged = mergePlayerSubmittedScenarioParticipantState({
-      currentState: current,
-      submittedState,
-    });
+    const merged = merge(current, submittedState);
 
-    expect(merged?.combat.combatContext.modifierBuckets.general).toEqual([general]);
-    expect(merged?.combat.combatContext.modifierBuckets.situationDb).toEqual([situationDbEntry]);
+    expect(merged.combat.combatContext.modifierBuckets.general).toEqual([general]);
+    expect(merged.combat.combatContext.modifierBuckets.situationDb).toEqual([situationDbEntry]);
   });
 });

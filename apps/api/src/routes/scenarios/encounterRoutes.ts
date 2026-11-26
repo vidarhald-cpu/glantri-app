@@ -5839,6 +5839,7 @@ async function normalizeScenarioParticipantModifierRowsForEncounter(input: {
         participantId: participant.id,
         scenarioId: participant.scenarioId,
         state: normalizedParticipant.state,
+        writer: { authority: "system" },
       });
     }),
   );

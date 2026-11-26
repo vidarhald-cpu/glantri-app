@@ -5,6 +5,7 @@ import {
   isEncounterMutable,
   isScenarioLiveInteractive,
   refreshScenarioParticipantPersistentCombatModifiers,
+  resolveScenarioParticipantStateReplacement,
   type CombatLogSummaryFacts,
   type EncounterSession,
   type EncounterSessionSummary,
@@ -12,6 +13,7 @@ import {
   type Scenario,
   type ScenarioParticipant,
   type ScenarioParticipantState,
+  type ScenarioParticipantStateWriterAuthority,
 } from "@glantri/domain";
 
 import {
@@ -474,41 +476,65 @@ export class EncounterService {
     input: {
       participantId: string;
       scenarioId: string;
+      /** Who is writing: the write authority decides by it, and the audit row records it. */
+      writer: ScenarioParticipantStateWriterAuthority;
     } & (
-      | { state: ScenarioParticipantState; update?: never }
+      | {
+          /**
+           * A whole-state replacement. It is decided against the participant as stored under its
+           * row lock (`resolveScenarioParticipantStateReplacement`): a GM or player replacement must
+           * name the revision it was built from, a player changes only what the player owns, and no
+           * replacement changes the stored combat effects.
+           */
+          expectedParticipantRevision?: string;
+          state: ScenarioParticipantState;
+          update?: never;
+        }
       /**
        * Derives the next state from the participant as stored at write time, under its row lock,
        * instead of replacing the whole state with one read earlier (#1126). An error it throws
        * aborts the write.
        */
-      | { state?: never; update: (current: ScenarioParticipant) => ScenarioParticipantState }
+      | {
+          expectedParticipantRevision?: never;
+          state?: never;
+          update: (current: ScenarioParticipant) => ScenarioParticipantState;
+        }
     ),
   ): Promise<ScenarioParticipant> {
     await this.assertScenarioAllowsLiveMutation(input.scenarioId);
     // This is the shared persisted-state boundary for participant effect mutations from
     // combat commands, undo, round-end duration changes, and direct GM effect editing.
-    const update = input.update;
-    const replacementState = update
-      ? undefined
-      : refreshScenarioParticipantPersistentCombatModifiers({ state: input.state! });
-    const participant = update
-      ? await this.scenarioRepository.updateScenarioParticipantStateFromCurrent({
-          participantId: input.participantId,
-          scenarioId: input.scenarioId,
-          update: (current) =>
-            refreshScenarioParticipantPersistentCombatModifiers({ state: update(current) }),
-        })
-      : await this.scenarioRepository.updateScenarioParticipantState({
-          participantId: input.participantId,
-          scenarioId: input.scenarioId,
-          state: replacementState!,
-        });
+    const { update, writer } = input;
+    const participant = await this.scenarioRepository.updateScenarioParticipantStateFromCurrent({
+      participantId: input.participantId,
+      scenarioId: input.scenarioId,
+      update: (current) =>
+        refreshScenarioParticipantPersistentCombatModifiers({
+          state: update
+            ? update(current)
+            : resolveScenarioParticipantStateReplacement({
+                current,
+                expectedParticipantRevision: input.expectedParticipantRevision,
+                submittedState: input.state!,
+                writer,
+              }),
+        }),
+    });
     const scenario = await this.scenarioRepository.getScenarioById(input.scenarioId);
 
     await this.scenarioRepository.createScenarioEventLog({
+      // The actor is the authenticated writer; a system write has none.
+      actorUserId: writer.authority === "system" ? null : writer.userId,
       eventType: "participant_state_updated",
       participantId: input.participantId,
-      payload: replacementState ?? participant.state,
+      payload: {
+        ...participant.state,
+        provenance: {
+          authority: writer.authority,
+          operation: update ? "derived_update" : "whole_state",
+        },
+      },
       phase: scenario?.liveState?.phase,
       roundNumber: scenario?.liveState?.roundNumber,
       scenarioId: input.scenarioId,
