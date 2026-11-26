@@ -696,6 +696,162 @@ if (!hasTaskApplicationDatabase) {
       });
     });
 
+    /**
+     * A stale replacement racing a `combatEffectsChange`, made deterministic.
+     *
+     * The test holds the participant's row lock in its own transaction (the barrier). The real
+     * `combatEffectsChange` request is sent and observed waiting on that lock; then the stale
+     * replacement is sent and observed waiting too, so anything it reads before the row lock is read
+     * while the change is still uncommitted. Releasing the barrier lets PostgreSQL grant the row lock
+     * in arrival order: the change commits first, and only then does the stale writer read the row
+     * under its own lock. A writer that decided from an earlier read rather than the locked row
+     * would drop the committed effect here; the correct one cannot.
+     */
+    describe("a stale replacement racing a combatEffectsChange (row-lock barrier)", () => {
+      const secondHit = (targetParticipantId: string) => ({
+        combatEffectsChange: {
+          effects: [
+            {
+              createdAt: NOW,
+              damage: 4,
+              effectGroup: "none",
+              generalDamage: 0,
+              id: "eff-dmg-2",
+              sourceEventId: "evt-2",
+              status: "active",
+              targetParticipantId,
+              type: "physical_damage",
+              updatedAt: NOW,
+            },
+          ],
+          event: {
+            createdAt: NOW,
+            description: "Second hit",
+            id: "evt-2",
+            sourceType: "combat_action",
+            targetParticipantId,
+          },
+          kind: "save_effect",
+        },
+      });
+
+      /** Sessions of this database currently waiting on a lock. */
+      async function lockWaiters(): Promise<number> {
+        const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        return row?.waiting ?? 0;
+      }
+
+      async function untilLockWaiters(count: number) {
+        const deadline = Date.now() + 15_000;
+        while ((await lockWaiters()) < count) {
+          if (Date.now() > deadline) throw new Error(`fewer than ${count} lock waiters`);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
+
+      /**
+       * Holds the participant's row lock until `release()`; `change` and then `stale` are started
+       * while it is held, each only once the previous one waits on the lock.
+       */
+      async function raceBehindRowLock<C, S>(input: {
+        change: () => Promise<C>;
+        participantId: string;
+        stale: () => Promise<S>;
+      }): Promise<{ change: C; stale: S }> {
+        let release!: () => void;
+        const released = new Promise<void>((resolve) => (release = resolve));
+        let held!: () => void;
+        const holding = new Promise<void>((resolve) => (held = resolve));
+        const barrier = prisma.$transaction(
+          async (transaction) => {
+            await transaction.$queryRaw`SELECT "id" FROM "ScenarioParticipant" WHERE "id" = ${input.participantId} FOR UPDATE`;
+            held();
+            await released;
+          },
+          { maxWait: 15_000, timeout: 60_000 },
+        );
+        try {
+          await holding;
+          const baseline = await lockWaiters();
+          const change = Promise.resolve().then(input.change);
+          await untilLockWaiters(baseline + 1);
+          const stale = Promise.resolve().then(input.stale);
+          await untilLockWaiters(baseline + 2);
+          release();
+          await barrier;
+          return { change: await change, stale: await stale };
+        } finally {
+          release();
+          await barrier.catch(() => undefined);
+        }
+      }
+
+      it("the GM's stale whole-state PUT cannot drop an effect committed while it waited", async () => {
+        const fixture = await seed();
+        const s0 = await gmRead(fixture, fixture.npcId);
+
+        const { change, stale } = await raceBehindRowLock({
+          change: () =>
+            putState(fixture, fixture.gmCookie, fixture.npcId, secondHit(fixture.npcId)),
+          participantId: fixture.npcId,
+          stale: () =>
+            putState(fixture, fixture.gmCookie, fixture.npcId, {
+              expectedParticipantRevision: s0.updatedAt,
+              state: s0.state,
+            }),
+        });
+
+        expect(change.statusCode, change.body).toBe(200);
+        expect(stale.statusCode, stale.body).toBe(409);
+        expect(stale.json<{ code: string }>().code).toBe("participant_state_changed");
+        const after = await stored(fixture.npcId);
+        expect(after.state.combatEffects!.effects.map((effect) => effect.id)).toEqual([
+          "eff-dmg-1",
+          "eff-bleed-1",
+          "eff-dmg-2",
+        ]);
+        expect(after.state.combatEffects!.events.map((event) => event.id)).toEqual([
+          "evt-1",
+          "evt-2",
+        ]);
+      });
+
+      it("the system writer's replacement from an earlier read keeps an effect committed while it waited", async () => {
+        const fixture = await seed();
+        const s0 = await stored(fixture.npcId);
+
+        const { change } = await raceBehindRowLock({
+          change: () =>
+            putState(fixture, fixture.gmCookie, fixture.npcId, secondHit(fixture.npcId)),
+          participantId: fixture.npcId,
+          stale: () =>
+            new EncounterService().updateScenarioParticipantState({
+              participantId: fixture.npcId,
+              scenarioId: fixture.scenario.id,
+              state: scenarioParticipantStateSchema.parse(s0.state),
+              writer: { authority: "system" },
+            }),
+        });
+
+        expect(change.statusCode, change.body).toBe(200);
+        const after = await stored(fixture.npcId);
+        expect(after.state.combatEffects!.effects.map((effect) => effect.id)).toEqual([
+          "eff-dmg-1",
+          "eff-bleed-1",
+          "eff-dmg-2",
+        ]);
+        expect(after.state.combatEffects!.events.map((event) => event.id)).toEqual([
+          "evt-1",
+          "evt-2",
+        ]);
+        expect(after.state.combatEffects!.criticalBleedAccumulator).toEqual(
+          s0.state.combatEffects!.criticalBleedAccumulator,
+        );
+      });
+    });
+
     describe("audit actor and provenance", () => {
       it("records no actor for a system writer, and keeps the stored effects", async () => {
         const fixture = await seed();
