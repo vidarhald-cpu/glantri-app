@@ -173,7 +173,15 @@ test.describe("S7 reduced Round End presentation", () => {
         await json(
           await page.request.put(
             `${API_URL}/scenarios/${scenario.scenario.id}/participants/${member.scenario.id}/state`,
-            { data: { state: { ...member.scenario.state, combatEffects: effects } } },
+            {
+              data: {
+                combatEffectsChange: {
+                  effects: effects.effects,
+                  event: effects.events[0],
+                  kind: "save_effect",
+                },
+              },
+            },
           ),
         );
         effectInputs[member.encounterId] = { combatEffects: effects };

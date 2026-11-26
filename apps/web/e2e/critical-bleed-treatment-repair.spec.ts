@@ -68,46 +68,52 @@ test.describe("Critical Bleed treatment command repair", () => {
     const effectId = `critical-bleed-${suffix}`;
     const sourceEventId = `critical-event-${suffix}`;
     const createdAt = new Date().toISOString();
+    // The C1 bleed is seeded through the explicit effects operation, with its source event.
     await json(
       await gmPage.request.put(
         `${API_URL}/scenarios/${scenario.scenario.id}/participants/${participant.participant.id}/state`,
         {
           data: {
-            state: {
-              ...participant.participant.state,
-              combatEffects: {
-                effects: [
-                  {
-                    createdAt,
-                    criticalRuntime: {
-                      bleed: {
-                        allowedControlStates: ["active", "partial", "staunched_zero", "resolved"],
-                        controlState: "active",
-                        currentRate: { denominator: 2, numerator: 1 },
-                        firstTickRound: 2,
-                        kind: "external",
-                        rate: { denominator: 2, numerator: 1 },
-                        sourceEffectKey: "blunt|arm|12|03",
-                        sourceRate: "1 HP / 2 rounds",
-                      },
-                      criticalKey: "blunt|arm|12",
-                      fixtureVersion: "c1-five-key-post-393-2026-09-06",
-                      kind: "bleed",
+            combatEffectsChange: {
+              effects: [
+                {
+                  createdAt,
+                  criticalRuntime: {
+                    bleed: {
+                      allowedControlStates: ["active", "partial", "staunched_zero", "resolved"],
+                      controlState: "active",
+                      currentRate: { denominator: 2, numerator: 1 },
+                      firstTickRound: 2,
+                      kind: "external",
+                      rate: { denominator: 2, numerator: 1 },
+                      sourceEffectKey: "blunt|arm|12|03",
+                      sourceRate: "1 HP / 2 rounds",
                     },
-                    damage: 0,
-                    description: "Bleed 1/2 HP per round.",
-                    effectGroup: "bleed",
-                    generalDamage: 0,
-                    id: effectId,
-                    sourceEventId,
-                    status: "active",
-                    targetParticipantId: participant.participant.id,
-                    type: "bleed",
-                    updatedAt: createdAt,
+                    criticalKey: "blunt|arm|12",
+                    fixtureVersion: "c1-five-key-post-393-2026-09-06",
+                    kind: "bleed",
                   },
-                ],
-                events: [],
+                  damage: 0,
+                  description: "Bleed 1/2 HP per round.",
+                  effectGroup: "bleed",
+                  generalDamage: 0,
+                  id: effectId,
+                  sourceEventId,
+                  status: "active",
+                  targetParticipantId: participant.participant.id,
+                  type: "bleed",
+                  updatedAt: createdAt,
+                },
+              ],
+              event: {
+                createdAt,
+                description: "Critical bleed.",
+                id: sourceEventId,
+                sourceLabel: "Critical",
+                sourceType: "manual",
+                targetParticipantId: participant.participant.id,
               },
+              kind: "save_effect",
             },
           },
         },
@@ -267,7 +273,12 @@ test.describe("Critical Bleed treatment command repair", () => {
       },
       description: "Bleed 1/2 HP per round.",
     });
-    expect(restored?.state.combatEffects?.events).toEqual([]);
+    // Clear leaves exactly the seeded source event: the treatment added none that survives.
+    expect(
+      (restored?.state.combatEffects?.events as Array<{ id: string }> | undefined)?.map(
+        (event) => event.id,
+      ),
+    ).toEqual([sourceEventId]);
 
     await playerContext.close();
   });

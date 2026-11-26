@@ -627,18 +627,22 @@ test.describe("#1126 a Character-screen save keeps concurrent combat writes", ()
     const loaded = await readParticipant(page.request, fixture.scenarioId, fixture.npcId);
     const cut = loaded.state.combatEffects!.effects[0]!;
 
-    // Another writer changes that effect while the screen is open.
+    // Another writer changes that effect while the screen is open, through the explicit effects
+    // operation (a whole-state save cannot change effects).
+    const cutEvent = loaded.state.combatEffects!.events.find(
+      (event) => event.id === cut.sourceEventId,
+    )!;
     await json(
       await page.request.put(
         `${API_URL}/scenarios/${fixture.scenarioId}/participants/${fixture.npcId}/state`,
         {
           data: {
-            state: {
-              ...loaded.state,
-              combatEffects: {
-                ...loaded.state.combatEffects,
-                effects: [{ ...cut, damage: 5 }],
-              },
+            combatEffectsChange: {
+              effects: [{ ...cut, damage: 5 }],
+              event: cutEvent,
+              kind: "save_effect",
+              previousEffect: cut,
+              previousEvent: cutEvent,
             },
           },
         },

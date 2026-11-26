@@ -408,7 +408,7 @@ test.describe("#1118 privacy: a player sees no NPC state", () => {
       await playerContext.request.get(`${API_URL}/auth/me`),
     );
 
-    // The GM gives the NPC a distinctive combat effect through the participant-state route.
+    // The GM gives the NPC a distinctive combat effect through the explicit effects operation.
     const secret = `NPC-secret-wound-${suffix}`;
     const npc = (await readParticipants(gmPage.request, fixture.scenarioId)).find(
       (participant) => participant.id === fixture.npcScenarioParticipantId,
@@ -421,35 +421,31 @@ test.describe("#1118 privacy: a player sees no NPC state", () => {
         `${API_URL}/scenarios/${fixture.scenarioId}/participants/${npc.id}/state`,
         {
           data: {
-            state: {
-              ...npc.state,
-              combatEffects: {
-                effects: [
-                  {
-                    createdAt: now,
-                    damage: 7,
-                    effectGroup: "none",
-                    generalDamage: 0,
-                    id: effectId,
-                    location: "chestBack",
-                    sourceEventId: eventId,
-                    status: "active",
-                    targetParticipantId: npc.id,
-                    type: "physical_damage",
-                    updatedAt: now,
-                  },
-                ],
-                events: [
-                  {
-                    createdAt: now,
-                    description: secret,
-                    id: eventId,
-                    sourceLabel: secret,
-                    sourceType: "manual",
-                    targetParticipantId: npc.id,
-                  },
-                ],
+            combatEffectsChange: {
+              effects: [
+                {
+                  createdAt: now,
+                  damage: 7,
+                  effectGroup: "none",
+                  generalDamage: 0,
+                  id: effectId,
+                  location: "chestBack",
+                  sourceEventId: eventId,
+                  status: "active",
+                  targetParticipantId: npc.id,
+                  type: "physical_damage",
+                  updatedAt: now,
+                },
+              ],
+              event: {
+                createdAt: now,
+                description: secret,
+                id: eventId,
+                sourceLabel: secret,
+                sourceType: "manual",
+                targetParticipantId: npc.id,
               },
+              kind: "save_effect",
             },
           },
         },
